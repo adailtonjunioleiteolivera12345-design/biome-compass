@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "biomecompass",
+  "version": "${version}",
+  "name": "Biome Compass",
+  "description": "Localiza biomas, inclusive cavernas, e guia o jogador ate eles.",
+  "license": "MIT",
+  "icon": "assets/biomecompass/textures/item/biome_compass.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["br.biomecompass.BiomeCompass"],
+    "client": ["br.biomecompass.client.BiomeCompassClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4.1",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

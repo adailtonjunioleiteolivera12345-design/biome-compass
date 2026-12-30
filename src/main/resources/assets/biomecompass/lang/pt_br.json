@@ -1,0 +1,20 @@
+{
+ "item.biomecompass.biome_compass": "Bússola de Biomas",
+ "bc.title": "Bússola de Biomas",
+ "bc.search": "Buscar bioma...",
+ "bc.all": "Todos",
+ "bc.surface": "Superfície",
+ "bc.ocean": "Oceano",
+ "bc.mountain": "Montanhas",
+ "bc.underground": "Subterrâneo",
+ "bc.cancel": "Cancelar destino",
+ "bc.close": "Fechar",
+ "bc.searching": "Procurando...",
+ "bc.not_found": "Bioma não encontrado num raio de 6400 blocos.",
+ "bc.wrong_dim": "Esse bioma não existe nesta dimensão.",
+ "bc.arrived": "Você chegou ao bioma selecionado!",
+ "bc.found": "DESTINO ENCONTRADO",
+ "bc.distance": "DISTÂNCIA: %s blocos",
+ "bc.other_dim": "Destino em outra dimensão",
+ "bc.unavailable": "(outra dimensão)"
+}

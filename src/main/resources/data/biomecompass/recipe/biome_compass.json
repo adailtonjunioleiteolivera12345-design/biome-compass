@@ -1,0 +1,7 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "key": { "P": "#minecraft:planks", "C": "minecraft:compass" },
+  "pattern": ["PPP", "PCP", "PPP"],
+  "result": { "id": "biomecompass:biome_compass", "count": 1 }
+}

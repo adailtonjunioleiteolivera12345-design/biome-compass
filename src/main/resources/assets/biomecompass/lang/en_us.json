@@ -1,0 +1,20 @@
+{
+ "item.biomecompass.biome_compass": "Biome Compass",
+ "bc.title": "Biome Compass",
+ "bc.search": "Search biome...",
+ "bc.all": "All",
+ "bc.surface": "Surface",
+ "bc.ocean": "Ocean",
+ "bc.mountain": "Mountains",
+ "bc.underground": "Underground",
+ "bc.cancel": "Cancel target",
+ "bc.close": "Close",
+ "bc.searching": "Searching...",
+ "bc.not_found": "Biome not found within 6400 blocks.",
+ "bc.wrong_dim": "This biome does not exist in this dimension.",
+ "bc.arrived": "You reached the selected biome!",
+ "bc.found": "DESTINATION FOUND",
+ "bc.distance": "DISTANCE: %s blocks",
+ "bc.other_dim": "Target is in another dimension",
+ "bc.unavailable": "(other dimension)"
+}
