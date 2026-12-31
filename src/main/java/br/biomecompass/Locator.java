@@ -7,6 +7,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -14,7 +16,9 @@ import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -24,6 +28,9 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BiomeTags;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.LodestoneTracker;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 
 import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
@@ -32,23 +39,33 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.fabricmc.fabric.api.tag.convention.v2.ConventionalBiomeTags;
 
 /** Toda a busca e o estado ficam no servidor. */
 public final class Locator {
 	private static final int RADIUS = 6400;
 
-	public record Target(String dimension, String biome, BlockPos pos, boolean arrived) {
+	public record Target(String dimension, String biome, BlockPos pos, boolean arrived, boolean guiding) {
 		static final Codec<Target> CODEC = RecordCodecBuilder.create(i -> i.group(
 				Codec.STRING.fieldOf("dimension").forGetter(Target::dimension),
 				Codec.STRING.fieldOf("biome").forGetter(Target::biome),
 				BlockPos.CODEC.fieldOf("pos").forGetter(Target::pos),
-				Codec.BOOL.fieldOf("arrived").forGetter(Target::arrived)
+				Codec.BOOL.fieldOf("arrived").forGetter(Target::arrived),
+				Codec.BOOL.optionalFieldOf("guiding", true).forGetter(Target::guiding)
 		).apply(i, Target::new));
+	}
+
+	/** Biomas visitados e posições já encontradas (chave "dimensão|bioma"). */
+	public record History(List<String> visited, Map<String, BlockPos> known) {
+		static final Codec<History> CODEC = RecordCodecBuilder.create(i -> i.group(
+				Codec.STRING.listOf().fieldOf("visited").forGetter(History::visited),
+				Codec.unboundedMap(Codec.STRING, BlockPos.CODEC).fieldOf("known").forGetter(History::known)
+		).apply(i, History::new));
 	}
 
 	private static final AttachmentType<Target> TARGET = AttachmentRegistry.create(BiomeCompass.id("target"),
 			builder -> builder.persistent(Target.CODEC).copyOnDeath());
+	private static final AttachmentType<History> HISTORY = AttachmentRegistry.create(BiomeCompass.id("history"),
+			builder -> builder.persistent(History.CODEC).copyOnDeath());
 
 	private static final Map<UUID, Search> SEARCHES = new LinkedHashMap<>();
 	private static final Map<String, BlockPos> CACHE = new HashMap<>();
@@ -76,30 +93,48 @@ public final class Locator {
 		for (Holder<Biome> biome : level.getChunkSource().getGenerator().getBiomeSource().possibleBiomes()) {
 			biome.unwrapKey().ifPresent(k -> here.add(k.identifier().toString()));
 		}
+		History history = history(player);
+		String dimension = level.dimension().identifier().toString();
 		List<Net.Entry> entries = new ArrayList<>();
 		level.registryAccess().lookupOrThrow(Registries.BIOME).listElements().forEach(ref -> {
 			String id = ref.key().identifier().toString();
-			entries.add(new Net.Entry(id, category(ref, id), here.contains(id)));
+			BlockPos known = history.known().get(dimension + "|" + id);
+			int distance = known == null ? -1 : (int) Math.sqrt(known.distSqr(player.blockPosition()));
+			entries.add(new Net.Entry(id, dimensionOf(ref), here.contains(id),
+					history.visited().contains(id), distance));
 		});
-		ServerPlayNetworking.send(player, new Net.Menu(entries));
+		int current = dimension.endsWith("the_nether") ? Net.NETHER
+				: dimension.endsWith("the_end") ? Net.END : Net.OVERWORLD;
+		ServerPlayNetworking.send(player, new Net.Menu(current, entries));
 	}
 
-	private static int category(Holder<Biome> biome, String id) {
-		if (biome.is(ConventionalBiomeTags.IS_CAVE) || biome.is(ConventionalBiomeTags.IS_UNDERGROUND)
-				|| id.contains("cave") || id.endsWith("deep_dark")) {
-			return Net.UNDERGROUND;
-		}
-		if (biome.is(BiomeTags.IS_OCEAN) || biome.is(ConventionalBiomeTags.IS_OCEAN)) return Net.OCEAN;
-		if (biome.is(BiomeTags.IS_MOUNTAIN) || biome.is(ConventionalBiomeTags.IS_MOUNTAIN)) return Net.MOUNTAIN;
-		return Net.SURFACE;
+	private static int dimensionOf(Holder<Biome> biome) {
+		if (biome.is(BiomeTags.IS_NETHER)) return Net.NETHER;
+		if (biome.is(BiomeTags.IS_END)) return Net.END;
+		return Net.OVERWORLD;
 	}
 
-	static void select(ServerPlayer player, String biomeId) {
+	private static History history(ServerPlayer player) {
+		History history = player.getAttached(HISTORY);
+		return history != null ? history : new History(List.of(), Map.of());
+	}
+
+	static void select(ServerPlayer player, String biomeId, boolean autoGuide) {
 		if (!holdsCompass(player)) return;
+		if (biomeId.equals("*")) {
+			Target t = player.getAttached(TARGET);
+			if (t != null) {
+				player.setAttached(TARGET, new Target(t.dimension(), t.biome(), t.pos(), t.arrived(), true));
+				syncCompasses(player);
+				send(player, Net.FOUND, t.dimension(), t.biome(), t.pos(), Net.NO_ALERT, true);
+			}
+			return;
+		}
 		if (biomeId.isEmpty()) {
 			SEARCHES.remove(player.getUUID());
 			player.removeAttached(TARGET);
-			send(player, Net.NONE, "", "", BlockPos.ZERO);
+			syncCompasses(player);
+			send(player, Net.NONE, "", "", BlockPos.ZERO, Net.NO_ALERT, false);
 			return;
 		}
 		Identifier id = Identifier.tryParse(biomeId);
@@ -112,18 +147,16 @@ public final class Locator {
 			player.sendOverlayMessage(Component.translatable("bc.wrong_dim"));
 			return;
 		}
-		Search current = SEARCHES.get(player.getUUID());
-		if (current != null && current.biomeId.equals(biomeId)) return;
-
 		player.removeAttached(TARGET);
-		Search search = new Search(level, key, biomeId, player.blockPosition());
+		syncCompasses(player);
+		Search search = new Search(level, key, biomeId, player.blockPosition(), autoGuide);
 		BlockPos cached = CACHE.get(search.cacheKey);
 		if (cached != null) {
 			SEARCHES.remove(player.getUUID());
 			finish(player, search, cached);
 		} else {
 			SEARCHES.put(player.getUUID(), search); // uma busca por jogador
-			send(player, Net.SEARCHING, search.dimension, biomeId, BlockPos.ZERO);
+			send(player, Net.SEARCHING, search.dimension, biomeId, BlockPos.ZERO, Net.NO_ALERT, autoGuide);
 		}
 	}
 
@@ -138,50 +171,84 @@ public final class Locator {
 			if (player != null && player.level() == search.level) {
 				search.run();
 				if (search.best == null) {
-					send(player, Net.NOT_FOUND, search.dimension, search.biomeId, BlockPos.ZERO);
+					send(player, Net.NOT_FOUND, search.dimension, search.biomeId, BlockPos.ZERO, Net.NO_ALERT, false);
 				} else {
 					if (CACHE.size() > 256) CACHE.clear();
 					CACHE.put(search.cacheKey, search.best);
 					finish(player, search, search.best);
 				}
 			} else if (player != null) {
-				send(player, Net.NONE, "", "", BlockPos.ZERO);
+				send(player, Net.NONE, "", "", BlockPos.ZERO, Net.NO_ALERT, false);
 			}
 		}
 		if (++ticks % 20 == 0) {
-			for (ServerPlayer player : server.getPlayerList().getPlayers()) checkArrival(player);
+			for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+				checkPosition(player);
+				syncCompasses(player);
+			}
 		}
 	}
 
 	private static void finish(ServerPlayer player, Search search, BlockPos pos) {
-		player.setAttached(TARGET, new Target(search.dimension, search.biomeId, pos, false));
-		send(player, Net.FOUND, search.dimension, search.biomeId, pos);
+		History history = history(player);
+		Map<String, BlockPos> known = new HashMap<>(history.known());
+		known.put(search.dimension + "|" + search.biomeId, pos);
+		player.setAttached(HISTORY, new History(history.visited(), known));
+		player.setAttached(TARGET, new Target(search.dimension, search.biomeId, pos, false, search.autoGuide));
+		syncCompasses(player);
+		send(player, Net.FOUND, search.dimension, search.biomeId, pos, Net.ALERT_FOUND, search.autoGuide);
 	}
 
-	private static void checkArrival(ServerPlayer player) {
-		Target t = player.getAttached(TARGET);
-		if (t == null || t.arrived()) return;
+	/** Registra o bioma visitado e verifica a chegada ao destino. */
+	private static void checkPosition(ServerPlayer player) {
 		ServerLevel level = player.level();
-		if (!level.dimension().identifier().toString().equals(t.dimension())) return;
-		boolean inside = level.getBiome(player.blockPosition()).unwrapKey()
-				.map(k -> k.identifier().toString().equals(t.biome())).orElse(false);
-		if (inside) {
-			player.sendOverlayMessage(Component.translatable("bc.arrived"));
-			player.setAttached(TARGET, new Target(t.dimension(), t.biome(), t.pos(), true));
+		String here = level.getBiome(player.blockPosition()).unwrapKey()
+				.map(k -> k.identifier().toString()).orElse("");
+		History history = history(player);
+		if (!here.isEmpty() && !history.visited().contains(here)) {
+			List<String> visited = new ArrayList<>(history.visited());
+			visited.add(here);
+			player.setAttached(HISTORY, new History(visited, history.known()));
+		}
+		Target t = player.getAttached(TARGET);
+		if (t == null || t.arrived() || !t.biome().equals(here)
+				|| !level.dimension().identifier().toString().equals(t.dimension())) return;
+		player.setAttached(TARGET, new Target(t.dimension(), t.biome(), t.pos(), true, t.guiding()));
+		send(player, Net.FOUND, t.dimension(), t.biome(), t.pos(), Net.ALERT_ARRIVED, t.guiding());
+	}
+
+	/** A agulha usa o mesmo mecanismo da bússola de magnetita do jogo. */
+	private static void syncCompasses(ServerPlayer player) {
+		Target t = player.getAttached(TARGET);
+		LodestoneTracker tracker = null;
+		if (t != null && t.guiding()) {
+			ResourceKey<Level> dimension = ResourceKey.create(Registries.DIMENSION, Identifier.parse(t.dimension()));
+			tracker = new LodestoneTracker(Optional.of(GlobalPos.of(dimension, t.pos())), false);
+		}
+		for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+			ItemStack stack = player.getInventory().getItem(i);
+			if (!stack.is(BiomeCompass.COMPASS)
+					|| Objects.equals(stack.get(DataComponents.LODESTONE_TRACKER), tracker)) continue;
+			if (tracker == null) {
+				stack.remove(DataComponents.LODESTONE_TRACKER);
+			} else {
+				stack.set(DataComponents.LODESTONE_TRACKER, tracker);
+			}
 		}
 	}
 
 	private static void sendSaved(ServerPlayer player) {
 		Target t = player.getAttached(TARGET);
 		if (t == null) {
-			send(player, Net.NONE, "", "", BlockPos.ZERO);
+			send(player, Net.NONE, "", "", BlockPos.ZERO, Net.NO_ALERT, false);
 		} else {
-			send(player, Net.FOUND, t.dimension(), t.biome(), t.pos());
+			send(player, Net.FOUND, t.dimension(), t.biome(), t.pos(), Net.NO_ALERT, t.guiding());
 		}
 	}
 
-	private static void send(ServerPlayer player, int status, String dimension, String biome, BlockPos pos) {
-		ServerPlayNetworking.send(player, new Net.State(status, dimension, biome, pos));
+	private static void send(ServerPlayer player, int status, String dimension, String biome, BlockPos pos,
+			int alert, boolean guiding) {
+		ServerPlayNetworking.send(player, new Net.State(status, dimension, biome, pos, alert, guiding));
 	}
 
 	/** Usa a mesma busca do /locate biome: consulta o gerador, sem carregar nem gerar chunks. */
@@ -190,9 +257,11 @@ public final class Locator {
 		final ResourceKey<Biome> biome;
 		final String biomeId, dimension, cacheKey;
 		final BlockPos origin;
+		final boolean autoGuide;
 		BlockPos best;
 
-		Search(ServerLevel level, ResourceKey<Biome> biome, String biomeId, BlockPos origin) {
+		Search(ServerLevel level, ResourceKey<Biome> biome, String biomeId, BlockPos origin, boolean autoGuide) {
+			this.autoGuide = autoGuide;
 			this.level = level;
 			this.biome = biome;
 			this.biomeId = biomeId;

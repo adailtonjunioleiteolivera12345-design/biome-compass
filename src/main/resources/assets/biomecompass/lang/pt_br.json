@@ -16,5 +16,6 @@
  "bc.found": "DESTINO ENCONTRADO",
  "bc.distance": "DISTÂNCIA: %s blocos",
  "bc.other_dim": "Destino em outra dimensão",
- "bc.unavailable": "(outra dimensão)"
+ "bc.unavailable": "(outra dimensão)",
+ "bc.paused": "Guia pausada"
 }
