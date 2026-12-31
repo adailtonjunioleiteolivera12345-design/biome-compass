@@ -36,11 +36,7 @@ import net.fabricmc.fabric.api.tag.convention.v2.ConventionalBiomeTags;
 
 /** Toda a busca e o estado ficam no servidor. */
 public final class Locator {
-	private static final int STEP = 32;
-	private static final int MAX_RING = 6400 / STEP;
-	private static final long BUDGET_NANOS = 4_000_000L; // por tick, somando todos os jogadores
-	private static final int[] SURFACE_Y = {64, 96, 128, 160, 200, 32, 0};
-	private static final int[] CAVE_Y = {-48, -32, -16, 0, 16, 32, 48, -60, 64, 96};
+	private static final int RADIUS = 6400;
 
 	public record Target(String dimension, String biome, BlockPos pos, boolean arrived) {
 		static final Codec<Target> CODEC = RecordCodecBuilder.create(i -> i.group(
@@ -120,8 +116,7 @@ public final class Locator {
 		if (current != null && current.biomeId.equals(biomeId)) return;
 
 		player.removeAttached(TARGET);
-		Search search = new Search(level, key, biomeId, player.blockPosition(),
-				category(level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(key), biomeId));
+		Search search = new Search(level, key, biomeId, player.blockPosition());
 		BlockPos cached = CACHE.get(search.cacheKey);
 		if (cached != null) {
 			SEARCHES.remove(player.getUUID());
@@ -133,28 +128,24 @@ public final class Locator {
 	}
 
 	private static void tick(MinecraftServer server) {
+		// No máximo uma busca por tick, para não acumular travamentos.
 		if (!SEARCHES.isEmpty()) {
-			long share = BUDGET_NANOS / SEARCHES.size();
 			Iterator<Map.Entry<UUID, Search>> it = SEARCHES.entrySet().iterator();
-			while (it.hasNext()) {
-				Map.Entry<UUID, Search> entry = it.next();
-				ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
-				Search search = entry.getValue();
-				if (player == null || player.level() != search.level) {
-					if (player != null) send(player, Net.NONE, "", "", BlockPos.ZERO);
-					it.remove();
-					continue;
+			Map.Entry<UUID, Search> entry = it.next();
+			it.remove();
+			ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
+			Search search = entry.getValue();
+			if (player != null && player.level() == search.level) {
+				search.run();
+				if (search.best == null) {
+					send(player, Net.NOT_FOUND, search.dimension, search.biomeId, BlockPos.ZERO);
+				} else {
+					if (CACHE.size() > 256) CACHE.clear();
+					CACHE.put(search.cacheKey, search.best);
+					finish(player, search, search.best);
 				}
-				if (search.run(System.nanoTime() + share)) {
-					it.remove();
-					if (search.best == null) {
-						send(player, Net.NOT_FOUND, search.dimension, search.biomeId, BlockPos.ZERO);
-					} else {
-						if (CACHE.size() > 256) CACHE.clear();
-						CACHE.put(search.cacheKey, search.best);
-						finish(player, search, search.best);
-					}
-				}
+			} else if (player != null) {
+				send(player, Net.NONE, "", "", BlockPos.ZERO);
 			}
 		}
 		if (++ticks % 20 == 0) {
@@ -193,60 +184,27 @@ public final class Locator {
 		ServerPlayNetworking.send(player, new Net.State(status, dimension, biome, pos));
 	}
 
-	/** Busca em anéis, fatiada entre ticks. Consulta só o gerador: não carrega nem gera chunks. */
+	/** Usa a mesma busca do /locate biome: consulta o gerador, sem carregar nem gerar chunks. */
 	private static final class Search {
 		final ServerLevel level;
 		final ResourceKey<Biome> biome;
 		final String biomeId, dimension, cacheKey;
 		final BlockPos origin;
-		final int[] heights;
 		BlockPos best;
-		private int ring, index;
 
-		Search(ServerLevel level, ResourceKey<Biome> biome, String biomeId, BlockPos origin, int category) {
+		Search(ServerLevel level, ResourceKey<Biome> biome, String biomeId, BlockPos origin) {
 			this.level = level;
 			this.biome = biome;
 			this.biomeId = biomeId;
 			this.origin = origin;
-			this.heights = category == Net.UNDERGROUND ? CAVE_Y : SURFACE_Y;
 			this.dimension = level.dimension().identifier().toString();
 			this.cacheKey = dimension + "|" + biomeId + "|" + (origin.getX() >> 8) + "|" + (origin.getZ() >> 8);
 		}
 
-		boolean run(long deadline) {
-			while (ring <= MAX_RING) {
-				int count = ring == 0 ? 1 : ring * 8;
-				while (index < count) {
-					sample(index++);
-					if (System.nanoTime() >= deadline) return false;
-				}
-				if (best != null) return true;
-				ring++;
-				index = 0;
-			}
-			return true;
-		}
-
-		private void sample(int i) {
-			int dx = 0, dz = 0;
-			if (ring > 0) {
-				int side = i / (ring * 2), off = i % (ring * 2) - ring;
-				switch (side) {
-					case 0 -> { dx = off; dz = -ring; }
-					case 1 -> { dx = ring; dz = off; }
-					case 2 -> { dx = -off; dz = ring; }
-					default -> { dx = -ring; dz = -off; }
-				}
-			}
-			int x = origin.getX() + dx * STEP;
-			int z = origin.getZ() + dz * STEP;
-			for (int y : heights) {
-				if (y < level.getMinY() || y > level.getMaxY()) continue;
-				if (level.getUncachedNoiseBiome(x >> 2, y >> 2, z >> 2).is(biome)) {
-					BlockPos found = new BlockPos((x & ~3) + 2, (y & ~3) + 2, (z & ~3) + 2);
-					if (best == null || found.distSqr(origin) < best.distSqr(origin)) best = found;
-					return;
-				}
+		void run() {
+			var found = level.findClosestBiome3d(holder -> holder.is(biome), origin, RADIUS, 32, 32);
+			if (found != null) {
+				best = found.getFirst();
 			}
 		}
 	}
